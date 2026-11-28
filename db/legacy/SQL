@@ -1,0 +1,78 @@
+-- Создание базы данных
+CREATE DATABASE cache_evaluation_db;
+
+-- Подключение к БД
+\c cache_evaluation_db;
+
+-- Создание таблицы STRATEGIES
+CREATE TABLE strategies (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(100) NOT NULL UNIQUE,
+    type VARCHAR(50) NOT NULL,
+    description TEXT,
+    config JSONB,
+    efficiency_score FLOAT DEFAULT 0.0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Создание таблицы METRICS
+CREATE TABLE metrics (
+    id SERIAL PRIMARY KEY,
+    application_id VARCHAR(100) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    total_requests INT DEFAULT 0,
+    cache_hits INT DEFAULT 0,
+    cache_misses INT DEFAULT 0,
+    avg_latency_ms FLOAT DEFAULT 0.0,
+    throughput_rps FLOAT DEFAULT 0.0,
+    memory_usage_percent FLOAT DEFAULT 0.0
+);
+
+-- Создание таблицы CACHE_RESULTS
+CREATE TABLE cache_results (
+    id SERIAL PRIMARY KEY,
+    metric_id INT NOT NULL,
+    strategy_id INT NOT NULL,
+    test_started TIMESTAMP NOT NULL,
+    test_ended TIMESTAMP,
+    hit_rate FLOAT DEFAULT 0.0,
+    miss_rate FLOAT DEFAULT 0.0,
+    avg_latency FLOAT DEFAULT 0.0,
+    evictions INT DEFAULT 0,
+    load_pattern VARCHAR(50),
+    FOREIGN KEY (metric_id) REFERENCES metrics(id) ON DELETE CASCADE,
+    FOREIGN KEY (strategy_id) REFERENCES strategies(id) ON DELETE CASCADE
+);
+
+-- Создание таблицы REPORTS
+CREATE TABLE reports (
+    id SERIAL PRIMARY KEY,
+    title VARCHAR(200) NOT NULL,
+    summary TEXT,
+    comparison_table JSONB,
+    recommended_strategy VARCHAR(100),
+    generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Создание индексов для оптимизации запросов
+CREATE INDEX idx_metrics_application_id ON metrics(application_id);
+CREATE INDEX idx_metrics_created_at ON metrics(created_at);
+CREATE INDEX idx_cache_results_metric_id ON cache_results(metric_id);
+CREATE INDEX idx_cache_results_strategy_id ON cache_results(strategy_id);
+CREATE INDEX idx_strategies_name ON strategies(name);
+CREATE INDEX idx_reports_generated_at ON reports(generated_at);
+
+-- Создание триггера для обновления updated_at
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = CURRENT_TIMESTAMP;
+    RETURN NEW;
+END;
+$$ language 'plpgsql';
+
+CREATE TRIGGER update_strategies_updated_at
+    BEFORE UPDATE ON strategies
+    FOR EACH ROW
+    EXECUTE FUNCTION update_updated_at_column();

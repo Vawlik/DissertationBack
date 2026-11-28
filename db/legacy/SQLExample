@@ -1,0 +1,77 @@
+-- 1. Получить все стратегии с их эффективностью
+SELECT name, type, efficiency_score
+FROM strategies
+ORDER BY efficiency_score DESC;
+
+-- 2. Получить результаты тестирования для конкретной стратегии
+SELECT
+    s.name as strategy_name,
+    cr.hit_rate,
+    cr.miss_rate,
+    cr.avg_latency,
+    cr.load_pattern,
+    m.total_requests,
+    m.throughput_rps
+FROM cache_results cr
+JOIN strategies s ON cr.strategy_id = s.id
+JOIN metrics m ON cr.metric_id = m.id
+WHERE s.name = 'Redis Cluster';
+
+-- 3. Рассчитать hit rate для всех метрик
+UPDATE metrics
+SET cache_hits = total_requests * 0.85,
+    cache_misses = total_requests * 0.15
+WHERE cache_hits = 0 AND cache_misses = 0;
+
+-- 4. Получить топ-3 стратегии по средней hit rate
+SELECT
+    s.name,
+    AVG(cr.hit_rate) as avg_hit_rate,
+    AVG(cr.avg_latency) as avg_latency,
+    COUNT(cr.id) as test_count
+FROM cache_results cr
+JOIN strategies s ON cr.strategy_id = s.id
+GROUP BY s.id, s.name
+ORDER BY avg_hit_rate DESC
+LIMIT 3;
+
+-- 5. Получить статистику по типам нагрузки
+SELECT
+    load_pattern,
+    COUNT(*) as test_count,
+    AVG(hit_rate) as avg_hit_rate,
+    AVG(avg_latency) as avg_latency
+FROM cache_results
+GROUP BY load_pattern;
+
+-- 6. Обновить efficiency_score для стратегий на основе результатов
+UPDATE strategies s
+SET efficiency_score = (
+    SELECT AVG(cr.hit_rate * 0.6 + (1 - cr.avg_latency/100) * 0.4)
+    FROM cache_results cr
+    WHERE cr.strategy_id = s.id
+);
+
+-- 7. Получить подробный отчет по приложению
+SELECT
+    m.application_id,
+    m.total_requests,
+    m.cache_hits,
+    m.cache_misses,
+    ROUND((m.cache_hits::float / NULLIF(m.total_requests, 0) * 100), 2) as hit_rate_percent,
+    m.avg_latency_ms,
+    m.throughput_rps
+FROM metrics m
+WHERE m.application_id = 'app-001';
+
+-- 8. Сравнить стратегии для read-heavy нагрузки
+SELECT
+    s.name,
+    s.type,
+    cr.hit_rate,
+    cr.avg_latency,
+    cr.evictions
+FROM cache_results cr
+JOIN strategies s ON cr.strategy_id = s.id
+WHERE cr.load_pattern = 'read-heavy'
+ORDER BY cr.hit_rate DESC, cr.avg_latency ASC;

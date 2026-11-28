@@ -1,0 +1,58 @@
+-- Вставка тестовых стратегий кэширования
+INSERT INTO strategies (name, type, description, config, efficiency_score) VALUES
+('Redis Standalone', 'in-memory', 'Одиночный инстанс Redis для кэширования',
+ '{"host": "localhost", "port": 6379, "maxmemory": "256mb", "eviction_policy": "allkeys-lru"}'::jsonb,
+ 0.0),
+
+('Redis Cluster', 'distributed', 'Кластер Redis для распределенного кэширования',
+ '{"nodes": 3, "replicas": 1, "maxmemory": "512mb", "eviction_policy": "volatile-lru"}'::jsonb,
+ 0.0),
+
+('Memcached', 'in-memory', 'Распределенная система кэширования Memcached',
+ '{"servers": ["localhost:11211"], "max_memory": 128, "threads": 4}'::jsonb,
+ 0.0),
+
+('In-Memory Cache', 'local', 'Локальное кэширование в памяти приложения',
+ '{"max_size": 10000, "expire_after_write": 3600}'::jsonb,
+ 0.0),
+
+('CDN Cache', 'edge', 'Кэширование на edge-серверах CDN',
+ '{"provider": "cloudflare", "ttl": 86400, "cache_level": "aggressive"}'::jsonb,
+ 0.0);
+
+-- Вставка тестовых метрик
+INSERT INTO metrics (application_id, total_requests, cache_hits, cache_misses,
+                     avg_latency_ms, throughput_rps, memory_usage_percent) VALUES
+('app-001', 10000, 8500, 1500, 12.5, 850.0, 45.2),
+('app-002', 15000, 12000, 3000, 8.3, 1200.0, 62.8),
+('app-003', 8000, 6400, 1600, 15.7, 650.0, 38.5),
+('app-004', 20000, 18000, 2000, 5.2, 1800.0, 71.3),
+('app-005', 5000, 3500, 1500, 22.1, 420.0, 28.9);
+
+-- Вставка результатов тестирования кэша
+INSERT INTO cache_results (metric_id, strategy_id, test_started, test_ended,
+                           hit_rate, miss_rate, avg_latency, evictions, load_pattern) VALUES
+(1, 1, '2024-01-15 10:00:00', '2024-01-15 11:00:00', 0.85, 0.15, 12.5, 150, 'read-heavy'),
+(1, 2, '2024-01-15 11:30:00', '2024-01-15 12:30:00', 0.88, 0.12, 10.2, 120, 'read-heavy'),
+(1, 3, '2024-01-15 13:00:00', '2024-01-15 14:00:00', 0.82, 0.18, 14.8, 180, 'read-heavy'),
+(2, 1, '2024-01-16 10:00:00', '2024-01-16 11:30:00', 0.80, 0.20, 8.3, 300, 'mixed'),
+(2, 2, '2024-01-16 12:00:00', '2024-01-16 13:30:00', 0.87, 0.13, 6.5, 210, 'mixed'),
+(2, 4, '2024-01-16 14:00:00', '2024-01-16 15:30:00', 0.75, 0.25, 11.2, 450, 'mixed'),
+(3, 1, '2024-01-17 09:00:00', '2024-01-17 10:00:00', 0.82, 0.18, 15.7, 160, 'write-heavy'),
+(3, 3, '2024-01-17 10:30:00', '2024-01-17 11:30:00', 0.79, 0.21, 18.3, 220, 'write-heavy'),
+(4, 2, '2024-01-18 10:00:00', '2024-01-18 12:00:00', 0.92, 0.08, 5.2, 180, 'read-heavy'),
+(4, 5, '2024-01-18 13:00:00', '2024-01-18 15:00:00', 0.95, 0.05, 3.8, 50, 'read-heavy'),
+(5, 4, '2024-01-19 09:00:00', '2024-01-19 10:00:00', 0.72, 0.28, 22.1, 380, 'mixed'),
+(5, 1, '2024-01-19 10:30:00', '2024-01-19 11:30:00', 0.78, 0.22, 18.5, 290, 'mixed');
+
+-- Вставка тестовых отчетов
+INSERT INTO reports (title, summary, comparison_table, recommended_strategy) VALUES
+('Сравнение стратегий для высоконагруженного приложения',
+ 'Проведен анализ 5 стратегий кэширования. Redis Cluster показал наилучшие результаты.',
+ '{"strategies": [{"name": "Redis Cluster", "score": 8.5}, {"name": "Redis Standalone", "score": 7.8}, {"name": "CDN Cache", "score": 7.2}]}'::jsonb,
+ 'Redis Cluster'),
+
+('Оценка кэширования для read-heavy нагрузки',
+ 'Для read-heavy нагрузки рекомендуется использовать Redis Cluster или CDN.',
+ '{"strategies": [{"name": "CDN Cache", "score": 9.1}, {"name": "Redis Cluster", "score": 8.8}]}'::jsonb,
+ 'CDN Cache');

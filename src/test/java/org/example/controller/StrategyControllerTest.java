@@ -32,7 +32,7 @@ class StrategyControllerTest {
         // Создаем тестовую стратегию (не удаляя существующие!)
         testStrategy = Strategy.builder()
                 .name("Test Strategy For Testing")
-                .type(CacheStrategyType.valueOf("in-memory"))
+                .type(CacheStrategyType.IN_MEMORY)
                 .description("Test description for automated tests")
                 .efficiencyScore(0.9999)
                 .build();

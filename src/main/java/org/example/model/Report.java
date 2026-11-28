@@ -4,6 +4,11 @@ import jakarta.persistence.*;
 import lombok.*;
 import java.time.LocalDateTime;
 
+/**
+ * Отчёт о многокритериальной оценке. Привязан к учётной записи владельца:
+ * пользователь видит только свои отчёты, администратор — все.
+ * null-владелец — исторические записи до введения ролевой модели (доступны админу).
+ */
 @Entity
 @Table(name = "reports")
 @Data
@@ -29,4 +34,8 @@ public class Report {
 
     @Column(name = "generated_at", nullable = false)
     private LocalDateTime generatedAt;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "user_id")
+    private User user;
 }
