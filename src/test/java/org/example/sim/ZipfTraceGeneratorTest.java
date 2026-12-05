@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ZipfTraceGeneratorTest {
 
     @Test
-    void детерминизм_тотЖеSeed_таЖеТрасса() {
+    void determinismSameSeedGivesSameTrace() {
         ZipfTraceGenerator g1 = new ZipfTraceGenerator(1000, 1.0, 42L);
         ZipfTraceGenerator g2 = new ZipfTraceGenerator(1000, 1.0, 42L);
         for (int i = 0; i < 1000; i++) {
@@ -23,7 +23,7 @@ class ZipfTraceGeneratorTest {
     }
 
     @Test
-    void эмпирическиеЧастоты_соответствуютЦипфу() {
+    void empiricalFrequenciesFollowZipf() {
         int n = 100;
         double s = 1.0;
         ZipfTraceGenerator gen = new ZipfTraceGenerator(n, s, 7L);
@@ -47,7 +47,7 @@ class ZipfTraceGeneratorTest {
     }
 
     @Test
-    void идеальныйКэш_полнойЁмкости_покрываетВсеОбращения() {
+    void idealCacheOfFullCapacityCoversAllRequests() {
         ZipfTraceGenerator gen = new ZipfTraceGenerator(500, 1.2, 1L);
         assertEquals(1.0, gen.idealHitRate(500), 1e-9);
         assertTrue(gen.idealHitRate(50) < gen.idealHitRate(100),

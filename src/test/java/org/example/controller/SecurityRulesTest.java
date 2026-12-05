@@ -1,5 +1,6 @@
 package org.example.controller;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -8,19 +9,28 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 /**
  * Проверка ролевой модели доступа: гость / пользователь / администратор.
+ * Класс открыт транзакцией: сессии входа и тестовые записи не остаются в базе.
  */
-@SpringBootTest
+@SpringBootTest(properties = "app.security.rate-limit.enabled=false")
 @AutoConfigureMockMvc
+@Transactional
 class SecurityRulesTest {
+
+    /** Тип JSON-ответа: объект с полями-значениями (идентификаторы приходят числами). */
+    private static final TypeReference<Map<String, Object>> JSON_OBJECT = new TypeReference<>() {
+    };
 
     @Autowired
     private MockMvc mockMvc;
@@ -34,23 +44,27 @@ class SecurityRulesTest {
                                 "username", username, "password", password))))
                 .andExpect(status().isOk())
                 .andReturn();
-        Map<?, ?> body = objectMapper.readValue(result.getResponse().getContentAsString(), Map.class);
-        String token = (String) body.get("token");
+        String token = (String) json(result).get("token");
         assertNotNull(token, "логин должен выдавать токен");
         return token;
+    }
+
+    /** Тело ответа как типизированный JSON-объект (без сырого типа Map). */
+    private Map<String, Object> json(MvcResult result) throws Exception {
+        return objectMapper.readValue(result.getResponse().getContentAsString(), JSON_OBJECT);
     }
 
     // ---- Гость (без токена) ----
 
     @Test
-    void гость_видитСтратегии_иЗапускаетОценку() throws Exception {
+    void guestSeesStrategiesAndRunsEvaluation() throws Exception {
         mockMvc.perform(get("/api/strategies"))
                 .andExpect(status().isOk());
 
         mockMvc.perform(post("/api/evaluation/calculate")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
-                                "strategyIds", java.util.List.of(1, 4),
+                                "strategyIds", List.of(1, 4),
                                 "loadPattern", "READ_HEAVY",
                                 "simParams", Map.of("requestCount", 5000),
                                 "maxAllowedStalenessMin", 5))))
@@ -59,23 +73,26 @@ class SecurityRulesTest {
     }
 
     @Test
-    void гость_неИмеетДоступаКОтчетам_иУправлениюСтратегиями() throws Exception {
-        mockMvc.perform(get("/api/reports")).andExpect(status().isForbidden());
+    void guestCannotAccessReportsOrManageStrategies() throws Exception {
+        // Без действительных учётных данных — 401 (а не 403: роль здесь ни при чём)
+        mockMvc.perform(get("/api/reports"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.success").value(false));
         mockMvc.perform(post("/api/reports/generate")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isUnauthorized());
         mockMvc.perform(post("/api/strategies")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
-                .andExpect(status().isForbidden());
-        mockMvc.perform(delete("/api/strategies/1")).andExpect(status().isForbidden());
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(delete("/api/strategies/1")).andExpect(status().isUnauthorized());
     }
 
     // ---- Пользователь ----
 
     @Test
-    void пользователь_создаетИВидитСвоиОтчеты() throws Exception {
+    void userCreatesAndSeesOwnReports() throws Exception {
         String token = login("user", "user");
 
         MvcResult created = mockMvc.perform(post("/api/reports/generate")
@@ -89,7 +106,7 @@ class SecurityRulesTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.ownerUsername").value("user"))
                 .andReturn();
-        Map<?, ?> report = objectMapper.readValue(created.getResponse().getContentAsString(), Map.class);
+        Map<String, Object> report = json(created);
 
         mockMvc.perform(get("/api/reports").header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
@@ -102,7 +119,7 @@ class SecurityRulesTest {
     }
 
     @Test
-    void пользователь_неможетУправлятьСтратегиями() throws Exception {
+    void userCannotManageStrategies() throws Exception {
         String token = login("user", "user");
         mockMvc.perform(post("/api/strategies")
                         .header("Authorization", "Bearer " + token)
@@ -117,7 +134,7 @@ class SecurityRulesTest {
     // ---- Администратор ----
 
     @Test
-    void админ_добавляетИУдаляетСтратегию() throws Exception {
+    void adminAddsAndDeletesStrategy() throws Exception {
         String token = login("admin", "admin");
 
         MvcResult created = mockMvc.perform(post("/api/strategies")
@@ -129,7 +146,7 @@ class SecurityRulesTest {
                                 "description", "Создана в тесте безопасности"))))
                 .andExpect(status().isOk())
                 .andReturn();
-        Map<?, ?> strategy = objectMapper.readValue(created.getResponse().getContentAsString(), Map.class);
+        Map<String, Object> strategy = json(created);
 
         mockMvc.perform(delete("/api/strategies/" + strategy.get("id"))
                         .header("Authorization", "Bearer " + token))
@@ -137,7 +154,7 @@ class SecurityRulesTest {
     }
 
     @Test
-    void админ_видитОтчётыДругихПользователей_иМожетИхУдалить() throws Exception {
+    void adminSeesAndDeletesReportsOfOtherUsers() throws Exception {
         // Пользователь создаёт отчёт
         String userToken = login("user", "user");
         MvcResult created = mockMvc.perform(post("/api/reports/generate")
@@ -149,7 +166,7 @@ class SecurityRulesTest {
                                 "recommendedStrategy", "X"))))
                 .andExpect(status().isOk())
                 .andReturn();
-        Map<?, ?> report = objectMapper.readValue(created.getResponse().getContentAsString(), Map.class);
+        Map<String, Object> report = json(created);
 
         // Администратор видит его в полном списке и удаляет
         String adminToken = login("admin", "admin");
@@ -163,8 +180,44 @@ class SecurityRulesTest {
     }
 
     @Test
-    void недействительныйТокен_отклоняется() throws Exception {
+    void invalidTokenIsRejected() throws Exception {
+        // Токен предъявлен, но испорчен: 401 с кодом ошибки в challenge (RFC 6750)
         mockMvc.perform(get("/api/reports").header("Authorization", "Bearer unknown-token"))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string("WWW-Authenticate", containsString("invalid_token")));
+    }
+
+    // ---- Расценки TCO в запросе оценки ----
+
+    @Test
+    void guestCanOverrideTcoPricesAndReceivesEffectiveOnes() throws Exception {
+        mockMvc.perform(post("/api/evaluation/calculate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "strategyIds", List.of(1, 4),
+                                "loadPattern", "READ_HEAVY",
+                                "simParams", Map.of("requestCount", 5000),
+                                "tcoPrices", Map.of("cpuPricePerMillionOps", 12.5),
+                                "maxAllowedStalenessMin", 5))))
+                .andExpect(status().isOk())
+                // Устойчивость оценена по полному плану сценариев нагрузки
+                .andExpect(jsonPath("$.stabilityInfo.scenarioCount").value(27))
+                .andExpect(jsonPath("$.stabilityInfo.iterations").value(500))
+                // В ответе — фактически применённые расценки: заданная и значения по умолчанию
+                .andExpect(jsonPath("$.scenario.tcoPrices.cpuPricePerMillionOps").value(12.5))
+                .andExpect(jsonPath("$.scenario.tcoPrices.opsCostPerNodeMonth").value(20.0));
+    }
+
+    @Test
+    void negativeTcoPricesAreRejected() throws Exception {
+        mockMvc.perform(post("/api/evaluation/calculate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "strategyIds", List.of(1, 4),
+                                "loadPattern", "READ_HEAVY",
+                                "tcoPrices", Map.of("memoryPricePerGbMonth", -1),
+                                "maxAllowedStalenessMin", 5))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("Расценки TCO должны быть конечными неотрицательными числами"));
     }
 }

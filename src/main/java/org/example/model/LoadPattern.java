@@ -1,5 +1,12 @@
 package org.example.model;
 
+import lombok.Getter;
+
+/**
+ * Профили нагрузки имитационного моделирования (§2.2): определяют дефолтные
+ * параметр Ципфа s и долю записей (см. CacheSimulator).
+ */
+@Getter
 public enum LoadPattern {
     READ_HEAVY("Доминирование чтений"),
     WRITE_HEAVY("Интенсивное обновление"),
@@ -9,9 +16,5 @@ public enum LoadPattern {
 
     LoadPattern(String description) {
         this.description = description;
-    }
-
-    public String getDescription() {
-        return description;
     }
 }

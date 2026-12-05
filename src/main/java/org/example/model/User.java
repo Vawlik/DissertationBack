@@ -5,6 +5,10 @@ import lombok.*;
 
 @Entity
 @Table(name = "users")
+/*
+  Учётная запись СППР. Роль определяет доступ: ROLE_USER — свои отчёты,
+  ROLE_ADMIN — все отчёты и управление справочником стратегий.
+ */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

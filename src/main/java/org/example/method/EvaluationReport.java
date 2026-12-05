@@ -1,6 +1,8 @@
 package org.example.method;
 
 import org.example.model.LoadPattern;
+import org.example.model.TcoPrices;
+
 import java.util.List;
 import java.util.Map;
 
@@ -15,6 +17,7 @@ public record EvaluationReport(
         CrossValidation crossValidation,   // перекрёстная проверка взвешенной суммой MAUT
         List<String> paretoSet,            // множество Парето-оптимальных конфигураций
         Map<String, Double> stability,     // коэффициенты устойчивости (Монте-Карло)
+        StabilityInfo stabilityInfo,       // условия анализа устойчивости
         Map<String, CriterionValues> criteriaMatrix, // матрица полезностей по листовым критериям
         List<Rejected> rejected,           // альтернативы, исключённые некомпенсаторным фильтром свежести
         AhpInfo ahp,                       // веса аспектов и метрики согласованности AHP
@@ -36,11 +39,24 @@ public record EvaluationReport(
                           double weightStaleness, double weightStaleShare,
                           double lambdaMax, double consistencyRatio, boolean consistent) {}
 
+    /**
+     * Условия анализа устойчивости Монте-Карло.
+     *
+     * @param iterations         число прогонов
+     * @param scenarioCount      число сценариев нагрузки в плане (1 — условия не варьировались)
+     * @param weightPerturbation относительный размах возмущения весов критериев
+     * @param loadPerturbation   относительный размах варьирования параметров нагрузки
+     */
+    public record StabilityInfo(int iterations, int scenarioCount,
+                                double weightPerturbation, double loadPerturbation) {}
+
     /** Метрики симуляции, сгруппированные по трём аспектам критериев из §1.2. */
     public record RawMetrics(PerformanceMetrics performance, EconomyMetrics economy, ConsistencyMetrics consistency) {}
 
+    /** @param localHits чтения, обслуженные локальным уровнем кэша без сетевого обмена (L1) */
     public record PerformanceMetrics(double p50Ms, double p95Ms, double p99Ms, double avgResponseMs,
-                                     double hitRate, int evictions, int totalRequests, int hits, int misses) {}
+                                     double hitRate, int evictions, int totalRequests, int hits,
+                                     int misses, int localHits) {}
 
     public record EconomyMetrics(double tcoMonthlyUsd, double tcoNoCacheMonthlyUsd,
                                  double memoryUsagePercent, long serializationOps, long networkBytes,
@@ -49,8 +65,8 @@ public record EvaluationReport(
     public record ConsistencyMetrics(int staleResponses, double staleShare, double avgStalenessMin,
                                      double invalidationDelayMs) {}
 
-    /** Эффективные условия прогона (с разрешёнными дефолтами профиля нагрузки). */
+    /** Эффективные условия прогона (с разрешёнными дефолтами профиля нагрузки и расценками TCO). */
     public record ScenarioInfo(LoadPattern loadPattern, double maxAllowedStalenessMin,
                                double zipfS, double writeShare, int requestCount, int objectCount,
-                               double assumedRps, double objectSizeKb) {}
+                               double assumedRps, double objectSizeKb, TcoPrices tcoPrices) {}
 }

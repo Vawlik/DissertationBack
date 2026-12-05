@@ -19,6 +19,11 @@ if ($port8080) {
     exit 0
 }
 
+# Локальный секрет подписи JWT: без него приложение работает с демонстрационным секретом
+if (-not (Test-Path (Join-Path $PSScriptRoot 'config\application.properties'))) {
+    & (Join-Path $PSScriptRoot 'new-jwt-secret.ps1')
+}
+
 $java = "$env:USERPROFILE\.jdks\temurin-21.0.12.1\bin\java.exe"
 if (-not (Test-Path $java)) { $java = "java" }
 

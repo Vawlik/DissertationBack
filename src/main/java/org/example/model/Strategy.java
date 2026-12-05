@@ -11,6 +11,11 @@ import java.time.LocalDateTime;
 
 @Entity
 @Table(name = "strategies")
+/*
+  Архитектура кэширования — альтернатива многокритериального выбора (справочник СППР).
+  Конфигурация хранится в JSONB; поле efficiency_score содержит последнюю оценку
+  метода для панели «Обзор».
+ */
 @Data @NoArgsConstructor @AllArgsConstructor @Builder
 public class Strategy {
     @Id
@@ -22,7 +27,7 @@ public class Strategy {
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 50)
-    private CacheStrategyType type; // <-- БЫЛО String, СТАЛО enum
+    private CacheStrategyType type;
 
     @Column(columnDefinition = "TEXT")
     private String description;
@@ -32,6 +37,7 @@ public class Strategy {
     private JsonNode config;
 
     @Column(name = "efficiency_score")
+    @Builder.Default
     private Double efficiencyScore = 0.0;
 
     @CreationTimestamp

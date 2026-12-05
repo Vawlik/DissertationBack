@@ -23,6 +23,11 @@ public record SimParams(
     public static final double DEFAULT_OBJECT_SIZE_KB = 1.0;
     public static final long DEFAULT_SEED = 42L;
 
+    /** Параметры, для которых применяются значения по умолчанию. */
+    public static SimParams defaults() {
+        return new SimParams(null, null, null, null, null, null, null);
+    }
+
     public int objectCountOr() {
         return objectCount != null && objectCount > 0 ? objectCount : DEFAULT_OBJECT_COUNT;
     }
@@ -42,5 +47,4 @@ public record SimParams(
     public long seedOr() {
         return seed != null ? seed : DEFAULT_SEED;
     }
-
 }

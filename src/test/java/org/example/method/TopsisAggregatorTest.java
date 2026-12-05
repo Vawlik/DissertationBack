@@ -11,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class TopsisAggregatorTest {
 
     @Test
-    void доминирующаяАльтернатива_близостьРавна1() {
+    void dominantAlternativeHasClosenessOne() {
         // A строго доминирует B по обоим критериям → C_A = 1, C_B = 0
         double[][] u = {
                 {1.0, 1.0},
@@ -24,7 +24,7 @@ class TopsisAggregatorTest {
     }
 
     @Test
-    void контрастныеАльтернативы_равнаяБлизость() {
+    void contrastingAlternativesHaveEqualCloseness() {
         // A = (1,0), B = (0,1): симметричный случай — оба на равном удалении от идеала,
         // C_i = 0.5 (D⁺ = D⁻ = 0.5 по каждому)
         double[][] u = {
@@ -38,7 +38,7 @@ class TopsisAggregatorTest {
     }
 
     @Test
-    void весКритерия_определяетПобедителя() {
+    void criterionWeightDeterminesWinner() {
         double[][] u = {
                 {1.0, 0.0},   // A: силён по критерию 0
                 {0.0, 1.0}    // B: силён по критерию 1
@@ -53,7 +53,7 @@ class TopsisAggregatorTest {
     }
 
     @Test
-    void коэффициентыБлизости_вОтрезкеОдинНоль() {
+    void closenessCoefficientsLieWithinUnitInterval() {
         double[][] u = {
                 {0.9, 0.1, 0.5},
                 {0.3, 0.8, 0.2},

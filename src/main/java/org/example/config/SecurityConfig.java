@@ -1,22 +1,30 @@
 package org.example.config;
 
-import org.example.auth.AuthFilter;
+import org.example.auth.JwtConfig;
+import org.example.auth.RateLimitFilter;
+import org.example.auth.RateLimitProperties;
+import org.example.auth.RestAccessRejections;
+import org.example.auth.SessionService;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
-import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * Ролевая модель доступа (СППР):
@@ -26,6 +34,12 @@ import java.util.Arrays;
  *   <li><b>ROLE_USER</b>: всё вышеперечисленное + свои отчёты;</li>
  *   <li><b>ROLE_ADMIN</b>: все отчёты, управление справочником стратегий.</li>
  * </ul>
+ * Аутентификация — access-токен JWT в заголовке {@code Authorization: Bearer}
+ * (проверка — штатный ресурс-сервер Spring Security, см. {@link JwtConfig}); токен действует,
+ * пока активна сессия входа (см. {@link SessionService}).
+ * Частота запросов к API ограничена по IP-адресу клиента (см. {@link RateLimitFilter}).
+ * Отказ в доступе возвращается JSON-ответом 401 (нет действительных учётных данных)
+ * или 403 (не хватает роли), превышение лимита — ответом 429.
  */
 @Configuration
 @EnableWebSecurity
@@ -38,16 +52,24 @@ public class SecurityConfig {
     }
 
     @Bean
-    @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
-    public SecurityFilterChain filterChain(HttpSecurity http, AuthFilter authFilter) throws Exception {
+    public SecurityFilterChain filterChain(HttpSecurity http, JwtDecoder jwtDecoder,
+                                           JwtAuthenticationConverter jwtAuthenticationConverter,
+                                           RestAccessRejections accessRejections,
+                                           RateLimitProperties rateLimitProperties) throws Exception {
         http
+                // Лимит частоты запросов — до аутентификации: отклонённый запрос не оплачивается
+                // ни проверкой токена и пароля, ни имитационным моделированием
+                .addFilterBefore(new RateLimitFilter(rateLimitProperties, accessRejections),
+                        BearerTokenAuthenticationFilter.class)
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
-                .csrf(csrf -> csrf.disable())
+                .csrf(AbstractHttpConfigurer::disable)
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .addFilterBefore(authFilter, UsernamePasswordAuthenticationFilter.class)
                 .authorizeHttpRequests(auth -> auth
-                        // Вход/выход и проверка токена
-                        .requestMatchers("/api/auth/**").permitAll()
+                        // Вход, регистрация, обновление и завершение сессии (refresh-токен — в cookie)
+                        .requestMatchers("/api/auth/login", "/api/auth/register",
+                                "/api/auth/refresh", "/api/auth/logout").permitAll()
+                        // Данные учётной записи — только владельцу действительного токена
+                        .requestMatchers("/api/auth/me").authenticated()
                         // Корректные коды ответа при ошибках разбора тела (400 вместо 403 при ошибках разбора тела)
                         .requestMatchers("/error").permitAll()
                         // Документация API (Swagger UI) — удобно показывать на защите
@@ -57,8 +79,13 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/evaluation/**").permitAll()
                         // Отчёты и управление стратегиями — только после входа
                         .anyRequest().authenticated()
-                );
-
+                )
+                .exceptionHandling(errors -> errors
+                        .authenticationEntryPoint(accessRejections)
+                        .accessDeniedHandler(accessRejections))
+                .oauth2ResourceServer(oauth2 -> oauth2.jwt(jwt -> jwt
+                        .decoder(jwtDecoder)
+                        .jwtAuthenticationConverter(jwtAuthenticationConverter)));
         return http.build();
     }
 
@@ -73,7 +100,7 @@ public class SecurityConfig {
                 "http://127.0.0.1:5174",
                 "http://127.0.0.1:5175"));
         configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS"));
-        configuration.setAllowedHeaders(Arrays.asList("*"));
+        configuration.setAllowedHeaders(List.of("*"));
         configuration.setAllowCredentials(true);
 
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();

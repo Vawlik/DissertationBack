@@ -6,35 +6,43 @@ import org.example.model.LoadPattern;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 
 /**
  * Трассо-ориентированная имитационная модель кэширующего слоя (§2.2 магистерской).
- *
  * По трассе запросов, порождённой генератором Ципфа (2.2), воспроизводится поведение
  * архетипа стратегии: LRU-вытеснение при переполнении и два механизма поддержания
  * согласованности — инвалидация по записи (in-memory, Redis, Memcached) и TTL-модель
  * (CDN). Отдача устаревшей копии с отложенной актуализацией воспроизводит SWR-семантику
  * из §2.3: клиент мгновенно получает ответ, а «цена свежести» фиксируется отдельно
  * в метриках согласованности (раздельный учёт воспринимаемой задержки и устаревания).
- *
  * Все стратегии прогоняются через ОДНУ И ТУ ЖЕ трассу при одинаковом seed
  * (метод общих случайных чисел, CRN) — это снижает дисперсию сравнения альтернатив.
+ * <p>
+ * Многоуровневая архитектура (§1.1, «локальный кэш + Redis») моделируется
+ * последовательным опросом уровней от ближнего к дальнему (look-through):
+ * попадание на уровне i стоит суммы задержек опроса уровней 0…i; свежая копия
+ * дальнего уровня поднимается в ближние (обратное заполнение), устаревшая —
+ * отдаётся, но не поднимается; промах на всех уровнях — выборка из источника
+ * и заполнение каждого уровня; запись устаревает копии на всех уровнях
+ * по их механизмам согласованности.
+ * <p>
+ * Допущение модели по стоимости: попадание на любом уровне кэша не создаёт трафика
+ * к источнику и операций сериализации — C_net учитывает только обмен с источником
+ * и синхронизацию узлов. Поэтому результаты одноуровневых архетипов описываются
+ * теми же формулами, что и до появления многоуровневой модели.
  */
 public class CacheSimulator {
 
     /** Относительный размах гауссова джиттера латентности. */
     private static final double JITTER_SIGMA = 0.15;
 
-    private final LoadPattern loadPattern;
-    private final SimParams params;
-    private final StrategySimProfile profile;
+    /** Исход обращения к уровню кэша. */
+    private enum Outcome { HIT, STALE, MISS }
 
-    /** Исход обращения чтения к кэшу. */
-    private enum ReadOutcome { HIT, STALE, MISS }
-
-    /** Состояние копии объекта в кэше. */
+    /** Состояние копии объекта в кэше уровня. */
     private static final class Entry {
         boolean present;
         double copyPlacedAtSec;     // момент помещения копии (копия соответствует данным на этот момент)
@@ -42,10 +50,97 @@ public class CacheSimulator {
         double pendingWriteAtSec;   // момент записи, сделавшей копию устаревшей
     }
 
+    /** Результат чтения: задержка, обслуживший уровень (−1 — промах на всех уровнях). */
+    private record ReadResult(double latencyMs, int servedBy, boolean stale, double stalenessMin) {
+    }
+
+    /** Состояние одного уровня кэширования: копии объектов, LRU-порядок и счётчики уровня. */
+    private static final class TierState {
+        private final StrategySimProfile tier;
+        private final boolean ttlMode;
+        private final double ttlSec;
+        private final Map<Integer, Entry> entries;
+        private long evictions;
+        private int peakCached;
+        private final LinkedHashMap<Integer, Boolean> lruOrder;
+
+        private TierState(StrategySimProfile tier, int expectedObjects) {
+            this.tier = tier;
+            this.ttlMode = tier.consistencyMode() == StrategySimProfile.ConsistencyMode.TTL;
+            this.ttlSec = tier.ttlMinutes() * 60.0;
+            this.entries = new HashMap<>(expectedObjects * 2);
+            // LRU-порядок: get/put обновляют позицию, при переполнении вытесняется старейший
+            this.lruOrder = new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Integer, Boolean> eldest) {
+                    if (size() > tier.capacityObjects()) {
+                        Entry evicted = entries.get(eldest.getKey());
+                        if (evicted != null) {
+                            evicted.present = false;
+                        }
+                        evictions++;
+                        return true;
+                    }
+                    return false;
+                }
+            };
+        }
+
+        /** Классификация исхода чтения без изменения состояния (чистая функция от текущего состояния). */
+        private Outcome classify(Entry entry, double nowSec) {
+            if (!entry.present) {
+                return Outcome.MISS;
+            }
+            if (ttlMode) {
+                if (nowSec >= entry.copyPlacedAtSec + ttlSec) {
+                    return Outcome.MISS; // TTL истёк — нужна выборка
+                }
+                // Данные изменены после помещения копии → отдаётся устаревшая версия
+                return entry.pendingWriteAtSec > entry.copyPlacedAtSec ? Outcome.STALE : Outcome.HIT;
+            }
+            if (entry.staleUntilSec > 0) {
+                return nowSec < entry.staleUntilSec ? Outcome.STALE : Outcome.MISS; // окно прошло → инвалидация
+            }
+            return Outcome.HIT;
+        }
+
+        /** Заполнение уровня копией объекта (после промаха или из дальнего уровня). */
+        private void fill(Entry entry, int object, double nowSec) {
+            if (!entry.present) {
+                lruOrder.put(object, Boolean.TRUE); // при переполнении вытеснит старейший
+            }
+            entry.present = true;
+            entry.copyPlacedAtSec = nowSec;
+            entry.pendingWriteAtSec = nowSec;
+            entry.staleUntilSec = 0;
+            peakCached = Math.max(peakCached, lruOrder.size());
+        }
+
+        /** Запись в источник устаревляет копию уровня по его механизму согласованности. */
+        private void invalidate(Entry entry, double nowSec) {
+            entry.pendingWriteAtSec = nowSec;
+            if (ttlMode) {
+                return; // TTL-модель: пурдж не выполняется, копия устаревает до истечения TTL
+            }
+            if (tier.propagationDelayMs() > 0) {
+                // Копия остаётся отдаваемой, но устаревшей на окно распространения инвалидации
+                entry.staleUntilSec = nowSec + tier.propagationDelayMs() / 1000.0;
+            } else {
+                // Локальный кэш приложения: мгновенная инвалидация
+                entry.present = false;
+                entry.staleUntilSec = 0;
+            }
+        }
+    }
+
+    private final CacheStrategyType type;
+    private final LoadPattern loadPattern;
+    private final SimParams params;
+
     public CacheSimulator(CacheStrategyType type, LoadPattern loadPattern, SimParams params) {
+        this.type = type;
         this.loadPattern = loadPattern;
         this.params = params;
-        this.profile = StrategySimProfile.forType(type);
     }
 
     // ---- Дефолты параметров, зависящие от профиля нагрузки (§2.2) ----
@@ -80,105 +175,65 @@ public class CacheSimulator {
         double zipfS = effectiveZipfS(loadPattern, params);
         double writeShare = effectiveWriteShare(loadPattern, params);
         double rps = params.assumedRpsOr();
-        double objectBytes = params.objectSizeKbOr() * 1024.0;
+        double objectSizeKb = params.objectSizeKbOr();
+        double objectBytes = objectSizeKb * 1024.0;
 
         ZipfTraceGenerator zipf = new ZipfTraceGenerator(objectCount, zipfS, params.seedOr());
         Random opRandom = new Random(params.seedOr() + 1);
         Random jitterRandom = new Random(params.seedOr() + 2);
 
-        Map<Integer, Entry> state = new HashMap<>(objectCount * 2);
-        long[] evictions = {0};
-        // LRU-порядок: get/put обновляют позицию, при переполнении вытесняется старейший
-        LinkedHashMap<Integer, Boolean> lruOrder = new LinkedHashMap<>(16, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<Integer, Boolean> eldest) {
-                if (size() > profile.capacityObjects()) {
-                    Entry evicted = state.get(eldest.getKey());
-                    if (evicted != null) {
-                        evicted.present = false;
-                    }
-                    evictions[0]++;
-                    return true;
-                }
-                return false;
-            }
-        };
-
-        boolean ttlMode = profile.consistencyMode() == StrategySimProfile.ConsistencyMode.TTL;
-        double ttlSec = profile.ttlMinutes() * 60.0;
+        List<TierState> tiers = StrategySimProfile.forType(type).tiers().stream()
+                .map(tier -> new TierState(tier, objectCount))
+                .toList();
+        TierState source = tiers.getLast(); // дальний уровень обращается к источнику данных
 
         double[] latencySamples = new double[traceLength];
-        long hits = 0, staleHits = 0, misses = 0, reads = 0, writes = 0;
+        long hits = 0, staleHits = 0, misses = 0, localHits = 0, reads = 0, writes = 0;
         long serializationOps = 0, networkBytes = 0;
         double stalenessSumMin = 0.0;
-        int peakCached = 0;
 
         for (int i = 0; i < traceLength; i++) {
             double nowSec = i / rps;
             int object = zipf.nextObject();
-            Entry entry = state.computeIfAbsent(object, k -> new Entry());
             double latency;
 
             if (opRandom.nextDouble() < writeShare) {
                 // ---- Запись: persist в источнике + трафик синхронизации узлов (2.3) ----
                 writes++;
-                latency = profile.writeLatencyMs();
+                latency = source.tier.writeLatencyMs();
                 serializationOps++;
-                networkBytes += (long) profile.replicationBytesPerWrite();
-                if (entry.present) {
-                    if (!ttlMode) {
-                        if (profile.propagationDelayMs() > 0) {
-                            // Копия остаётся отдаваемой, но устаревшей на окно распространения инвалидации
-                            entry.pendingWriteAtSec = nowSec;
-                            entry.staleUntilSec = nowSec + profile.propagationDelayMs() / 1000.0;
-                        } else {
-                            // Локальный кэш приложения: мгновенная инвалидация
-                            entry.present = false;
-                            entry.staleUntilSec = 0;
-                            entry.pendingWriteAtSec = nowSec;
-                        }
-                    } else {
-                        // TTL-модель: пурдж не выполняется, копия устаревает до истечения TTL
-                        entry.pendingWriteAtSec = nowSec;
+                for (TierState level : tiers) {
+                    networkBytes += (long) level.tier.replicationBytesPerWrite();
+                }
+                for (TierState level : tiers) {
+                    Entry entry = level.entries.get(object);
+                    if (entry != null && entry.present) {
+                        level.invalidate(entry, nowSec);
                     }
                 }
             } else {
-                // ---- Чтение: классификация исхода, затем действие ----
+                // ---- Чтение: опрос уровней, затем учёт исхода ----
                 reads++;
-                ReadOutcome outcome = classify(entry, nowSec, ttlMode, ttlSec);
-                latency = switch (outcome) {
-                    case HIT -> {
-                        hits++;
-                        lruOrder.get(object); // касание LRU
-                        yield profile.hitLatencyMs();
-                    }
-                    case STALE -> {
+                ReadResult result = read(tiers, object, nowSec);
+                if (result.servedBy() < 0) {
+                    // Промах: выборка из источника (§1.1) — сериализация (C_cpu) и трафик
+                    // «возврата к источнику» (C_net, §2.2)
+                    misses++;
+                    serializationOps += 2;
+                    networkBytes += (long) objectBytes;
+                } else {
+                    if (result.stale()) {
                         // Устаревшая отдача (SWR-семантика, §2.3)
                         staleHits++;
-                        stalenessSumMin += (nowSec - entry.pendingWriteAtSec) / 60.0;
-                        lruOrder.get(object);
-                        yield profile.hitLatencyMs();
+                        stalenessSumMin += result.stalenessMin();
+                    } else {
+                        hits++;
                     }
-                    case MISS -> {
-                        // Промах: выборка из источника (§1.1) — сериализация (C_cpu) и трафик
-                        // «возврата к источнику» (C_net, §2.2), затем помещение копии в кэш
-                        misses++;
-                        serializationOps += 2;
-                        networkBytes += (long) objectBytes;
-                        double missLatency = profile.hitLatencyMs()
-                                + profile.backendFetchMs()
-                                + profile.routingMissExtraMs();
-                        if (!entry.present) {
-                            lruOrder.put(object, Boolean.TRUE); // при переполнении вытеснит старейший
-                        }
-                        entry.present = true;
-                        entry.copyPlacedAtSec = nowSec;
-                        entry.pendingWriteAtSec = nowSec;
-                        entry.staleUntilSec = 0;
-                        peakCached = Math.max(peakCached, lruOrder.size());
-                        yield missLatency;
+                    if (tiers.get(result.servedBy()).tier.isLocal()) {
+                        localHits++;
                     }
-                };
+                }
+                latency = result.latencyMs();
             }
 
             latencySamples[i] = jitter(latency, jitterRandom);
@@ -189,14 +244,26 @@ public class CacheSimulator {
         double hitRate = reads == 0 ? 0.0 : (double) (hits + staleHits) / reads;
         double staleShare = reads == 0 ? 0.0 : (double) staleHits / reads;
         double avgStalenessMin = staleHits == 0 ? 0.0 : stalenessSumMin / staleHits;
-        double peakUsedMb = peakCached * params.objectSizeKbOr() / 1024.0;
-        double memoryUsagePercent = Math.min(100.0, peakUsedMb / profile.memoryBudgetMb() * 100.0);
-        // Окно актуализации: для TTL-архитектур — сам TTL, для инвалидации — задержка распространения
-        double actualizationDelayMs = ttlMode ? profile.ttlMinutes() * 60_000.0 : profile.propagationDelayMs();
+        // Память: пиковое использование суммируется по уровням, загрузка бюджета — по худшему уровню
+        double peakUsedMb = 0.0;
+        double memoryUsagePercent = 0.0;
+        double actualizationDelayMs = 0.0;
+        long evictions = 0;
+        for (TierState level : tiers) {
+            double levelUsedMb = level.peakCached * objectSizeKb / 1024.0;
+            peakUsedMb += levelUsedMb;
+            memoryUsagePercent = Math.max(memoryUsagePercent,
+                    Math.min(100.0, levelUsedMb / level.tier.memoryBudgetMb() * 100.0));
+            // Окно актуализации: для TTL-уровней — сам TTL, для инвалидации — задержка распространения
+            actualizationDelayMs = Math.max(actualizationDelayMs, level.ttlMode
+                    ? level.tier.ttlMinutes() * 60_000.0
+                    : level.tier.propagationDelayMs());
+            evictions += level.evictions;
+        }
 
         return new SimulationResult(
                 traceLength, (int) reads, (int) writes, (int) hits, (int) staleHits, (int) misses,
-                (int) evictions[0],
+                (int) localHits, (int) evictions,
                 new SimulationResult.PerformanceStats(
                         SimulationResult.percentile(sorted, 0.50),
                         SimulationResult.percentile(sorted, 0.95),
@@ -208,25 +275,46 @@ public class CacheSimulator {
         );
     }
 
-    /** Классификация исхода чтения без изменения состояния (чистая функция от текущего состояния). */
-    private ReadOutcome classify(Entry entry, double nowSec, boolean ttlMode, double ttlSec) {
-        if (!entry.present) {
-            return ReadOutcome.MISS;
-        }
-        if (ttlMode) {
-            if (nowSec >= entry.copyPlacedAtSec + ttlSec) {
-                return ReadOutcome.MISS; // TTL истёк — нужна выборка
+    /**
+     * Чтение объекта с последовательным опросом уровней от ближнего к дальнему.
+     * Изменяет состояние уровней (создание копий, касание LRU, заполнение);
+     * учёт счётчиков потока выполняет вызывающий код.
+     */
+    private static ReadResult read(List<TierState> tiers, int object, double nowSec) {
+        double probeMs = 0.0;
+        for (int depth = 0; depth < tiers.size(); depth++) {
+            TierState level = tiers.get(depth);
+            Entry entry = level.entries.computeIfAbsent(object, k -> new Entry());
+            Outcome outcome = level.classify(entry, nowSec);
+            // Обращение к уровню стоит его задержки при любом исходе
+            probeMs += level.tier.hitLatencyMs();
+            if (outcome == Outcome.MISS) {
+                continue; // уровень пуст — опрашивается следующий
             }
-            // Данные изменены после помещения копии → отдаётся устаревшая версия
-            return entry.pendingWriteAtSec > entry.copyPlacedAtSec ? ReadOutcome.STALE : ReadOutcome.HIT;
+            level.lruOrder.get(object); // касание LRU
+            if (outcome == Outcome.HIT) {
+                // Обратное заполнение: свежая копия дальнего уровня поднимается в ближние
+                for (int nearer = 0; nearer < depth; nearer++) {
+                    TierState target = tiers.get(nearer);
+                    target.fill(target.entries.get(object), object, nowSec);
+                }
+                return new ReadResult(probeMs, depth, false, 0.0);
+            }
+            // Устаревшая отдача (SWR-семантика, §2.3); копия не поднимается в ближние уровни —
+            // иначе устаревание пережило бы окно актуализации
+            return new ReadResult(probeMs, depth, true, (nowSec - entry.pendingWriteAtSec) / 60.0);
         }
-        if (entry.staleUntilSec > 0) {
-            return nowSec < entry.staleUntilSec ? ReadOutcome.STALE : ReadOutcome.MISS; // окно прошло → инвалидация
+        // Промах на всех уровнях: выборка из источника и заполнение каждого уровня
+        TierState source = tiers.getLast();
+        for (TierState level : tiers) {
+            level.fill(level.entries.get(object), object, nowSec);
         }
-        return ReadOutcome.HIT;
+        return new ReadResult(
+                probeMs + source.tier.backendFetchMs() + source.tier.routingMissExtraMs(),
+                -1, false, 0.0);
     }
 
-    private double jitter(double base, Random random) {
+    private static double jitter(double base, Random random) {
         double jittered = base * (1.0 + JITTER_SIGMA * random.nextGaussian());
         return Math.max(0.05, jittered);
     }

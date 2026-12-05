@@ -1,21 +1,25 @@
 package org.example.method;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
+import java.util.stream.IntStream;
 
 /**
  * Анализ чувствительности и устойчивости рекомендаций методом Монте-Карло (§2.3).
- *
- * Веса критериев и параметры нагрузки задаются с неопределённостью, поэтому
- * входные веса подвергаются случайным возмущениям (±30% с перенормировкой).
- * Коэффициент устойчивости альтернативы — доля прогонов, в которых она остаётся
- * лучшей: если малое изменение веса радикально меняет ранжирование, решение
- * признаётся неустойчивым и рискованным для внедрения.
- *
- * Пересчёт выполняется по готовой матрице полезностей без повторного сбора
- * телеметрии — заявленная в §2.3 вычислительная эффективность метода.
+ * Веса критериев и параметры нагрузки известны с неопределённостью, поэтому
+ * в каждом прогоне они варьируются совместно: сценарий нагрузки выбирается
+ * случайно из плана {@link LoadScenarios}, а веса подвергаются мультипликативному
+ * возмущению (±30% с перенормировкой). Коэффициент устойчивости альтернативы —
+ * доля прогонов, в которых она остаётся лучшей: если малое изменение весов или
+ * условий эксплуатации радикально меняет ранжирование, решение признаётся
+ * неустойчивым и рискованным для внедрения.
+ * Пересчёт выполняется по готовым матрицам полезностей сценариев без повторного
+ * сбора телеметрии в каждом прогоне — заявленная в §2.3 вычислительная
+ * эффективность метода: моделирование выполняется один раз на сценарий плана.
  */
 public final class MonteCarloStability {
 
@@ -36,11 +40,48 @@ public final class MonteCarloStability {
                                   int iterations) {
     }
 
+    /** Анализ устойчивости в неизменных условиях: одна матрица полезностей, варьируются только веса. */
     public static StabilityResult analyze(double[][] utilityMatrix, List<String> names,
                                           double[] baseWeights, int iterations, long seed) {
-        if (names.size() != utilityMatrix.length) {
-            throw new IllegalArgumentException("Число имён не совпадает с числом альтернатив");
+        return analyze(new double[][][]{utilityMatrix}, names, baseWeights, iterations, seed);
+    }
+
+    /**
+     * Анализ устойчивости по сценариям нагрузки.
+     *
+     * @param scenarioMatrices матрицы полезностей [сценарий][альтернатива][критерий], значения ∈ [0,1];
+     *                         строка {@code null} — альтернатива исключена некомпенсаторным
+     *                         фильтром свежести в этом сценарии и в нём не участвует
+     * @param names            имена альтернатив в порядке строк матриц
+     * @param baseWeights      базовые веса листовых критериев, Σ = 1
+     * @param iterations       число прогонов Монте-Карло
+     * @param seed             база генератора случайных чисел (воспроизводимость)
+     * @return доли победителей по каждой альтернативе; сумма долей меньше 1, если в части
+     *         прогонов сценарий не содержал ни одной допустимой альтернативы
+     */
+    public static StabilityResult analyze(double[][][] scenarioMatrices, List<String> names,
+                                          double[] baseWeights, int iterations, long seed) {
+        if (scenarioMatrices.length == 0) {
+            throw new IllegalArgumentException("Не задано ни одного сценария нагрузки");
         }
+        if (iterations <= 0) {
+            throw new IllegalArgumentException("Число прогонов Монте-Карло должно быть положительным");
+        }
+        // По каждому сценарию заранее отбираются допустимые альтернативы: компактная матрица
+        // полезностей и соответствие «строка → индекс альтернативы»
+        int scenarioCount = scenarioMatrices.length;
+        double[][][] admissible = new double[scenarioCount][][];
+        int[][] alternativeOfRow = new int[scenarioCount][];
+        for (int s = 0; s < scenarioCount; s++) {
+            double[][] scenario = scenarioMatrices[s];
+            if (scenario.length != names.size()) {
+                throw new IllegalArgumentException("Число строк сценария не совпадает с числом альтернатив");
+            }
+            admissible[s] = Arrays.stream(scenario).filter(Objects::nonNull).toArray(double[][]::new);
+            alternativeOfRow[s] = IntStream.range(0, scenario.length)
+                    .filter(i -> scenario[i] != null).toArray();
+        }
+
         Random random = new Random(seed);
         Map<String, Integer> topsisWins = new LinkedHashMap<>();
         Map<String, Integer> weightedSumWins = new LinkedHashMap<>();
@@ -50,14 +91,18 @@ public final class MonteCarloStability {
         });
 
         for (int iter = 0; iter < iterations; iter++) {
+            // Один сценарий не разыгрывается: генератор расходуется только на веса
+            int scenario = scenarioCount > 1 ? random.nextInt(scenarioCount) : 0;
             double[] perturbed = perturb(baseWeights, random);
-            double[] closeness = TopsisAggregator.closeness(utilityMatrix, perturbed);
-            double[] sums = WeightedSumAggregator.scores(utilityMatrix, perturbed);
 
-            int topTopsis = argmax(closeness);
-            int topSum = argmax(sums);
-            topsisWins.merge(names.get(topTopsis), 1, Integer::sum);
-            weightedSumWins.merge(names.get(topSum), 1, Integer::sum);
+            double[][] matrix = admissible[scenario];
+            if (matrix.length == 0) {
+                continue; // в сценарии нет допустимых альтернатив — победитель не фиксируется
+            }
+            recordWin(names, alternativeOfRow[scenario],
+                    TopsisAggregator.closeness(matrix, perturbed), topsisWins);
+            recordWin(names, alternativeOfRow[scenario],
+                    WeightedSumAggregator.scores(matrix, perturbed), weightedSumWins);
         }
 
         Map<String, Double> topsisShare = new LinkedHashMap<>();
@@ -84,13 +129,15 @@ public final class MonteCarloStability {
         return perturbed;
     }
 
-    private static int argmax(double[] values) {
+    /** Зачёт победы альтернативы с максимальной оценкой (при равенстве — первая в порядке строк). */
+    private static void recordWin(List<String> names, int[] alternativeOfRow, double[] scores,
+                                  Map<String, Integer> wins) {
         int best = 0;
-        for (int i = 1; i < values.length; i++) {
-            if (values[i] > values[best]) {
-                best = i;
+        for (int row = 1; row < scores.length; row++) {
+            if (scores[row] > scores[best]) {
+                best = row;
             }
         }
-        return best;
+        wins.merge(names.get(alternativeOfRow[best]), 1, Integer::sum);
     }
 }

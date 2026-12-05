@@ -2,7 +2,6 @@ package org.example.method;
 
 import lombok.RequiredArgsConstructor;
 import org.example.method.AhpWeights.AhpResult;
-import org.example.model.CacheResults;
 import org.example.model.EvaluationRequest;
 import org.example.model.LoadPattern;
 import org.example.model.Strategy;
@@ -10,9 +9,9 @@ import org.example.model.TcoPrices;
 import org.example.repository.StrategyRepository;
 import org.example.sim.CacheSimulator;
 import org.example.sim.SimParams;
+import org.example.sim.SimulationResult;
 import org.example.sim.SimulationService;
 import org.example.sim.SimulationService.SimulatedRun;
-import org.example.sim.SimulationResult;
 import org.example.sim.StrategySimProfile;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -20,9 +19,12 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -32,14 +34,14 @@ import java.util.stream.Collectors;
  * (предмет исследования). Конвейер:
  * <ol>
  *   <li>имитационное моделирование каждой альтернативы на профиле нагрузки (§2.2);</li>
- *   <li>калькуляция TCO из телеметрических счётчиков (2.3);</li>
+ *   <li>калькуляция TCO из телеметрических счётчиков (2.3) по заданным расценкам;</li>
  *   <li>приведение метрик к полезностям u_j(x) ∈ [0,1] (элемент MAUT, §2.1);</li>
  *   <li>некомпенсаторный фильтр свежести: альтернативы выше бизнес-порога исключаются (§2.3);</li>
  *   <li>веса критериев по AHP с контролем согласованности CR &lt; 0.1 (§2.1);</li>
  *   <li>скаляризация TOPSIS — основной агрегатор, взвешенная сумма (2.1) —
  *       перекрёстная проверка;</li>
  *   <li>множество Парето-оптимальных конфигураций и анализ устойчивости
- *       Монте-Карло (§2.3).</li>
+ *       Монте-Карло при совместном варьировании весов и параметров нагрузки (§2.3).</li>
  * </ol>
  */
 @Service
@@ -51,15 +53,17 @@ public class EvaluationMethodService {
     private final StrategyRepository strategyRepository;
     private final SimulationService simulationService;
 
+    /** Прогон альтернативы в заданных условиях: телеметрия и стоимость до применения фильтра свежести. */
+    private record Assessment(SimulatedRun run, TcoCalculator.TcoBreakdown tco,
+                              TcoCalculator.TcoBreakdown tcoNoCache, double avgStalenessMin) {
+    }
+
     /** Внутреннее представление допустимой (не отклонённой фильтром) альтернативы. */
     private record Candidate(
             Strategy strategy,
-            double[] utility,      // [u_lat, u_hit, u_tco, u_stale]
-            double[] aspectUtils,  // [U_perf, U_econ, U_cons]
-            CacheResults entity,
-            SimulationResult sim,
-            TcoCalculator.TcoBreakdown tco,
-            TcoCalculator.TcoBreakdown tcoNoCache
+            Assessment assessment,
+            double[] utility,      // [u_lat, u_hit, u_tco, u_stale, u_share]
+            double[] aspectUtils   // [U_perf, U_econ, U_cons]
     ) {
         String name() {
             return strategy.getName();
@@ -71,70 +75,45 @@ public class EvaluationMethodService {
         if (request.loadPattern() == null) {
             throw new IllegalArgumentException("Не указан профиль нагрузки (loadPattern)");
         }
-        if (request.strategyIds() == null || request.strategyIds().isEmpty()) {
-            throw new IllegalArgumentException("Не выбрано ни одной стратегии для сравнения");
-        }
+        validatePrices(request.tcoPrices());
+        List<Strategy> ordered = loadStrategies(request.strategyIds());
+        // Баллы «Обзора» сопоставимы только внутри одного запуска метода, поэтому обновляются
+        // лишь при полном сравнении справочника — иначе на графике смешивались бы оценки разных запусков
+        boolean fullComparison = ordered.size() == strategyRepository.count();
+
         double threshold = request.maxAllowedStalenessMin() != null && request.maxAllowedStalenessMin() > 0
                 ? request.maxAllowedStalenessMin() : DEFAULT_MAX_STALENESS_MIN;
         TcoPrices prices = request.tcoPrices() != null ? request.tcoPrices() : TcoPrices.defaults();
-        SimParams simParams = request.simParams() != null ? request.simParams()
-                : new SimParams(null, null, null, null, null, null, null);
+        SimParams simParams = request.simParams() != null ? request.simParams() : SimParams.defaults();
 
         // ---- AHP: веса аспектов из парных сравнений (CR-контроль внутри) ----
         double[][] ahpMatrix = request.ahpMatrix() != null ? request.ahpMatrix() : AhpWeights.identity();
         AhpResult ahp = AhpWeights.compute(ahpMatrix);
         double[] leafWeights = AhpWeights.leafWeights(ahp.aspectWeights());
 
-        // ---- Стратегии в порядке, заданном запросом ----
-        Map<Long, Strategy> loaded = strategyRepository.findAllById(request.strategyIds()).stream()
-                .collect(Collectors.toMap(Strategy::getId, Function.identity()));
-        List<Strategy> ordered = request.strategyIds().stream()
-                .map(loaded::get)
-                .filter(java.util.Objects::nonNull)
-                .toList();
-        if (ordered.isEmpty()) {
-            throw new IllegalArgumentException("Выбранные стратегии не найдены");
-        }
-
-        // ---- Симуляция, TCO, матрица полезностей, фильтр свежести ----
+        // ---- Базовый сценарий: симуляция, TCO, матрица полезностей, фильтр свежести ----
         List<Candidate> accepted = new ArrayList<>();
         List<EvaluationReport.Rejected> rejected = new ArrayList<>();
         for (Strategy strategy : ordered) {
-            SimulatedRun run = simulationService.simulateForStrategy(
-                    strategy, request.loadPattern(), simParams);
-            StrategySimProfile profile = StrategySimProfile.forType(strategy.getType());
-            TcoCalculator.TcoBreakdown tco = TcoCalculator.monthly(
-                    run.simulation(), simParams, profile, prices);
-            TcoCalculator.TcoBreakdown tcoNoCache = TcoCalculator.monthlyNoCache(
-                    run.simulation(), simParams, prices);
-
-            double avgStaleness = run.simulation().consistency().avgStalenessMin();
-            if (avgStaleness > threshold) {
+            Assessment assessment = assess(strategy, request.loadPattern(), simParams, prices);
+            if (assessment.avgStalenessMin() > threshold) {
                 // Некомпенсаторное исключение (§2.3): свежесть не компенсируется
                 // производительностью или экономикой
                 rejected.add(new EvaluationReport.Rejected(
-                        strategy.getName(), avgStaleness, threshold,
+                        strategy.getName(), assessment.avgStalenessMin(), threshold,
                         String.format("Среднее устаревание %.2f мин превышает бизнес-порог %.2f мин",
-                                avgStaleness, threshold)));
-                strategy.setEfficiencyScore(0.0);
-                strategyRepository.save(strategy);
+                                assessment.avgStalenessMin(), threshold)));
                 continue;
             }
-
-            double uLat = ValueFunctions.latency(run.entity().getP95Latency());
-            double uHit = ValueFunctions.hitRate(run.entity().getHitRate());
-            double uTco = ValueFunctions.tco(tco.total(), tcoNoCache.total());
-            double uStale = ValueFunctions.staleness(avgStaleness, threshold);
-            double uShare = ValueFunctions.staleShare(run.simulation().consistency().staleShare());
-            // Порядок листовых критериев: [u_lat, u_hit, u_tco, u_stale, u_share]
-            double[] utility = {uLat, uHit, uTco, uStale, uShare};
-            // Агрегаты аспектов для Парето: внутри аспекта веса делятся поровну (допущение AHP-иерархии)
-            double[] aspectUtils = {(uLat + uHit) / 2.0, uTco, (uStale + uShare) / 2.0};
-            accepted.add(new Candidate(strategy, utility, aspectUtils,
-                    run.entity(), run.simulation(), tco, tcoNoCache));
+            accepted.add(toCandidate(strategy, assessment, threshold));
         }
 
-        return buildReport(request, threshold, ahp, leafWeights, accepted, rejected);
+        EvaluationReport report = buildReport(request.loadPattern(), simParams, prices,
+                threshold, ahp, leafWeights, accepted, rejected);
+        if (fullComparison) {
+            applyScores(ordered, report);
+        }
+        return report;
     }
 
     /** Профиль устойчивости: оценка по полной матрице сценариев нагрузки (введение, §2.3). */
@@ -154,18 +133,68 @@ public class EvaluationMethodService {
         return matrix;
     }
 
+    // ---- Оценка альтернативы в заданных условиях ----
+
+    private Assessment assess(Strategy strategy, LoadPattern pattern, SimParams params, TcoPrices prices) {
+        SimulatedRun run = simulationService.simulateForStrategy(strategy, pattern, params);
+        return new Assessment(run,
+                TcoCalculator.monthly(run.simulation(), params, StrategySimProfile.forType(strategy.getType()), prices),
+                TcoCalculator.monthlyNoCache(run.simulation(), params, prices),
+                run.simulation().consistency().avgStalenessMin());
+    }
+
+    /** Вектор полезностей альтернативы, прошедшей фильтр свежести. */
+    private static Candidate toCandidate(Strategy strategy, Assessment assessment, double threshold) {
+        SimulationResult sim = assessment.run().simulation();
+        double uLat = ValueFunctions.latency(sim.performance().p95Ms());
+        double uHit = ValueFunctions.hitRate(sim.performance().hitRate());
+        double uTco = ValueFunctions.tco(assessment.tco().total(), assessment.tcoNoCache().total());
+        double uStale = ValueFunctions.staleness(assessment.avgStalenessMin(), threshold);
+        double uShare = ValueFunctions.staleShare(sim.consistency().staleShare());
+        // Порядок листовых критериев: [u_lat, u_hit, u_tco, u_stale, u_share]
+        double[] utility = {uLat, uHit, uTco, uStale, uShare};
+        // Агрегаты аспектов для Парето: внутри аспекта веса делятся поровну (допущение AHP-иерархии)
+        double[] aspectUtils = {(uLat + uHit) / 2.0, uTco, (uStale + uShare) / 2.0};
+        return new Candidate(strategy, assessment, utility, aspectUtils);
+    }
+
+    /**
+     * Матрицы полезностей допустимых альтернатив по сценариям плана нагрузки.
+     * Альтернатива, исключённая фильтром свежести в сценарии, получает строку {@code null}
+     * и в этом сценарии не участвует. Для единственной альтернативы план не строится.
+     */
+    private double[][][] scenarioUtilities(List<Candidate> accepted, LoadPattern pattern, SimParams simParams,
+                                           double threshold, TcoPrices prices) {
+        double[][] baseMatrix = accepted.stream().map(Candidate::utility).toArray(double[][]::new);
+        if (accepted.size() < 2) {
+            return new double[][][]{baseMatrix};
+        }
+        List<SimParams> plan = LoadScenarios.plan(pattern, simParams);
+        double[][][] scenarios = new double[plan.size()][accepted.size()][];
+        for (int s = 0; s < plan.size(); s++) {
+            for (int i = 0; i < accepted.size(); i++) {
+                Strategy strategy = accepted.get(i).strategy();
+                Assessment assessment = assess(strategy, pattern, plan.get(s), prices);
+                if (assessment.avgStalenessMin() <= threshold) {
+                    scenarios[s][i] = toCandidate(strategy, assessment, threshold).utility();
+                }
+            }
+        }
+        return scenarios;
+    }
+
     // ---- Сборка отчёта ----
 
-    private EvaluationReport buildReport(EvaluationRequest request, double threshold, AhpResult ahp,
-                                         double[] leafWeights, List<Candidate> accepted,
-                                         List<EvaluationReport.Rejected> rejected) {
-        String[] topsisRanking = new String[0];
+    private EvaluationReport buildReport(LoadPattern pattern, SimParams simParams, TcoPrices prices,
+                                         double threshold, AhpResult ahp, double[] leafWeights,
+                                         List<Candidate> accepted, List<EvaluationReport.Rejected> rejected) {
         String recommended = null;
         double recommendedScore = 0.0;
         List<EvaluationReport.Ranked> rankedList = List.of();
         EvaluationReport.CrossValidation crossValidation = null;
         List<String> paretoSet = List.of();
         Map<String, Double> stability = Map.of();
+        int scenarioCount = 1;
 
         if (!accepted.isEmpty()) {
             double[][] utilityMatrix = accepted.stream().map(Candidate::utility).toArray(double[][]::new);
@@ -175,7 +204,7 @@ public class EvaluationMethodService {
             double[] sums = WeightedSumAggregator.scores(utilityMatrix, leafWeights);
 
             // Стабильная сортировка по убыванию: равные оценки сохраняют порядок входа
-            topsisRanking = rankBy(names, closeness);
+            String[] topsisRanking = rankBy(names, closeness);
             String[] sumRanking = rankBy(names, sums);
 
             recommended = topsisRanking[0];
@@ -189,9 +218,12 @@ public class EvaluationMethodService {
                     .collect(Collectors.toMap(Candidate::name, Candidate::aspectUtils, (a, b) -> a, LinkedHashMap::new)));
             paretoSet = List.copyOf(pareto);
 
+            // Устойчивость (§2.3): совместное варьирование весов критериев и параметров нагрузки
+            double[][][] scenarios = scenarioUtilities(accepted, pattern, simParams, threshold, prices);
+            scenarioCount = scenarios.length;
             MonteCarloStability.StabilityResult stabilityResult = MonteCarloStability.analyze(
-                    utilityMatrix, names, leafWeights, MonteCarloStability.DEFAULT_ITERATIONS,
-                    (request.simParams() != null ? request.simParams().seedOr() : 0L) + 3);
+                    scenarios, names, leafWeights, MonteCarloStability.DEFAULT_ITERATIONS,
+                    simParams.seedOr() + 3);
             stability = stabilityResult.topsisTop1Share();
 
             rankedList = new ArrayList<>();
@@ -200,17 +232,6 @@ public class EvaluationMethodService {
                 rankedList.add(new EvaluationReport.Ranked(
                         name, closeness[idx], sums[idx], pareto.contains(name)));
             }
-        }
-
-        // Обновление последней оценки стратегии (для панели «Обзор»)
-        for (Candidate candidate : accepted) {
-            candidate.strategy().setEfficiencyScore(
-                    rankedList.stream()
-                            .filter(r -> r.strategyName().equals(candidate.name()))
-                            .findFirst()
-                            .map(EvaluationReport.Ranked::topsisScore)
-                            .orElse(0.0));
-            strategyRepository.save(candidate.strategy());
         }
 
         Map<String, EvaluationReport.CriterionValues> criteriaMatrix = new LinkedHashMap<>();
@@ -229,27 +250,45 @@ public class EvaluationMethodService {
                 crossValidation,
                 paretoSet,
                 stability,
+                new EvaluationReport.StabilityInfo(MonteCarloStability.DEFAULT_ITERATIONS, scenarioCount,
+                        MonteCarloStability.PERTURBATION, LoadScenarios.PERTURBATION),
                 criteriaMatrix,
                 rejected,
                 buildAhpInfo(ahp, leafWeights),
                 rawMetrics,
-                buildScenarioInfo(request, threshold)
+                buildScenarioInfo(pattern, simParams, threshold, prices)
         );
     }
 
+    /**
+     * Обновление последней оценки стратегий для панели «Обзор»: балл — коэффициент
+     * близости TOPSIS, 0 — альтернатива исключена фильтром свежести.
+     */
+    private void applyScores(List<Strategy> ordered, EvaluationReport report) {
+        Map<String, Double> scores = new HashMap<>();
+        for (EvaluationReport.Ranked ranked : report.rankedList()) {
+            scores.put(ranked.strategyName(), ranked.topsisScore());
+        }
+        for (Strategy strategy : ordered) {
+            strategy.setEfficiencyScore(scores.getOrDefault(strategy.getName(), 0.0));
+        }
+        strategyRepository.saveAll(ordered);
+    }
+
     private EvaluationReport.RawMetrics buildRawMetrics(Candidate candidate) {
-        SimulationResult.PerformanceStats perf = candidate.sim().performance();
-        SimulationResult.EconomyStats econ = candidate.sim().economy();
-        SimulationResult.ConsistencyStats cons = candidate.sim().consistency();
+        SimulationResult sim = candidate.assessment().run().simulation();
+        SimulationResult.PerformanceStats perf = sim.performance();
+        SimulationResult.EconomyStats econ = sim.economy();
+        SimulationResult.ConsistencyStats cons = sim.consistency();
         return new EvaluationReport.RawMetrics(
                 new EvaluationReport.PerformanceMetrics(
                         perf.p50Ms(), perf.p95Ms(), perf.p99Ms(), perf.avgResponseMs(),
-                        perf.hitRate(), candidate.sim().evictions(),
-                        candidate.sim().totalRequests(), candidate.sim().hits(), candidate.sim().misses()),
+                        perf.hitRate(), sim.evictions(),
+                        sim.totalRequests(), sim.hits(), sim.misses(), sim.localHits()),
                 new EvaluationReport.EconomyMetrics(
-                        candidate.tco().total(), candidate.tcoNoCache().total(),
+                        candidate.assessment().tco().total(), candidate.assessment().tcoNoCache().total(),
                         econ.memoryUsagePercent(), econ.serializationOps(), econ.networkBytes(),
-                        candidate.tco()),
+                        candidate.assessment().tco()),
                 new EvaluationReport.ConsistencyMetrics(
                         cons.staleResponses(), cons.staleShare(), cons.avgStalenessMin(),
                         cons.invalidationDelayMs())
@@ -263,18 +302,61 @@ public class EvaluationMethodService {
                 ahp.lambdaMax(), ahp.consistencyRatio(), ahp.isConsistent());
     }
 
-    private EvaluationReport.ScenarioInfo buildScenarioInfo(EvaluationRequest request, double threshold) {
-        var params = request.simParams();
+    /** Эффективные условия прогона с фактически применёнными расценками TCO. */
+    private static EvaluationReport.ScenarioInfo buildScenarioInfo(LoadPattern pattern, SimParams params,
+                                                                   double threshold, TcoPrices prices) {
         return new EvaluationReport.ScenarioInfo(
-                request.loadPattern(),
+                pattern,
                 threshold,
-                CacheSimulator.effectiveZipfS(request.loadPattern(), params),
-                CacheSimulator.effectiveWriteShare(request.loadPattern(), params),
-                params != null ? params.requestCountOr() : 0,
-                params != null ? params.objectCountOr() : 0,
-                params != null ? params.assumedRpsOr() : 0,
-                params != null ? params.objectSizeKbOr() : 0
+                CacheSimulator.effectiveZipfS(pattern, params),
+                CacheSimulator.effectiveWriteShare(pattern, params),
+                params.requestCountOr(),
+                params.objectCountOr(),
+                params.assumedRpsOr(),
+                params.objectSizeKbOr(),
+                new TcoPrices(prices.memoryPriceOr(), prices.trafficPriceOr(),
+                        prices.cpuPriceOr(), prices.opsCostOr())
         );
+    }
+
+    // ---- Валидация и загрузка ----
+
+    /** Стратегии в порядке, заданном запросом. */
+    private List<Strategy> loadStrategies(List<Long> strategyIds) {
+        if (strategyIds == null || strategyIds.isEmpty()) {
+            throw new IllegalArgumentException("Не выбрано ни одной стратегии для сравнения");
+        }
+        if (new HashSet<>(strategyIds).size() != strategyIds.size()) {
+            throw new IllegalArgumentException("Стратегии не должны повторяться в списке сравнения");
+        }
+        Map<Long, Strategy> loaded = strategyRepository.findAllById(strategyIds).stream()
+                .collect(Collectors.toMap(Strategy::getId, Function.identity()));
+        List<Strategy> ordered = strategyIds.stream()
+                .map(loaded::get)
+                .filter(Objects::nonNull)
+                .toList();
+        if (ordered.isEmpty()) {
+            throw new IllegalArgumentException("Выбранные стратегии не найдены");
+        }
+        return ordered;
+    }
+
+    /** Расценки TCO — конечные неотрицательные величины; {@code null} в компоненте означает значение по умолчанию. */
+    private static void validatePrices(TcoPrices prices) {
+        if (prices == null) {
+            return;
+        }
+        boolean invalid = invalidPrice(prices.memoryPricePerGbMonth())
+                || invalidPrice(prices.trafficPricePerGb())
+                || invalidPrice(prices.cpuPricePerMillionOps())
+                || invalidPrice(prices.opsCostPerNodeMonth());
+        if (invalid) {
+            throw new IllegalArgumentException("Расценки TCO должны быть конечными неотрицательными числами");
+        }
+    }
+
+    private static boolean invalidPrice(Double value) {
+        return value != null && (!Double.isFinite(value) || value < 0);
     }
 
     private static String[] rankBy(List<String> names, double[] scores) {

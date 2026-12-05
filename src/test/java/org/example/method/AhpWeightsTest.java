@@ -2,6 +2,8 @@ package org.example.method;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -12,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AhpWeightsTest {
 
     @Test
-    void единичнаяМатрица_равнозначныеАспекты() {
+    void identityMatrixGivesEqualAspectWeights() {
         AhpWeights.AhpResult result = AhpWeights.compute(AhpWeights.identity());
         assertEquals(1.0 / 3, result.aspectWeights()[0], 1e-9);
         assertEquals(1.0 / 3, result.aspectWeights()[1], 1e-9);
@@ -23,7 +25,7 @@ class AhpWeightsTest {
     }
 
     @Test
-    void классическийПримерСаати_известныеВеса() {
+    void saatyClassicExampleGivesKnownWeights() {
         // Пример из руководств по AHP: матрица [[1,3,5],[1/3,1,3],[1/5,1/3,1]]
         double[][] matrix = {
                 {1, 3, 5},
@@ -39,7 +41,7 @@ class AhpWeightsTest {
     }
 
     @Test
-    void циклическиНесогласованнаяМатрица_отклоняется() {
+    void cyclicallyInconsistentMatrixIsRejected() {
         // A>B, B>C, но C>A — грубое противоречие суждений
         double[][] cyclic = {
                 {1, 9, 1.0 / 9},
@@ -51,7 +53,7 @@ class AhpWeightsTest {
     }
 
     @Test
-    void обратнаяСимметрия_нижнийТреугольникИгнорируется() {
+    void reciprocityLowerTriangleIsIgnored() {
         // a[j][i] всегда вычисляется как 1/a[i][j] по верхнему треугольнику
         double[][] raw = {
                 {1, 3, 5},
@@ -69,7 +71,7 @@ class AhpWeightsTest {
     }
 
     @Test
-    void распределениеПоЛистовымКритериям() {
+    void weightsAreDistributedOverLeafCriteria() {
         // Производительность делится поровну между latency и hitRate,
         // согласованность — поровну между величиной устаревания и частотой устаревших ответов
         double[] leaf = AhpWeights.leafWeights(new double[]{0.6, 0.3, 0.1});
@@ -78,11 +80,11 @@ class AhpWeightsTest {
         assertEquals(0.3, leaf[2], 1e-12);   // tco
         assertEquals(0.05, leaf[3], 1e-12);  // staleness
         assertEquals(0.05, leaf[4], 1e-12);  // staleShare
-        assertEquals(1.0, java.util.Arrays.stream(leaf).sum(), 1e-12);
+        assertEquals(1.0, Arrays.stream(leaf).sum(), 1e-12);
     }
 
     @Test
-    void некорректнаяМатрица_отклоняется() {
+    void malformedMatrixIsRejected() {
         double[][] badSize = {{1, 1}, {1, 1}};
         assertThrows(IllegalArgumentException.class, () -> AhpWeights.compute(badSize));
         double[][] negative = {{1, -3, 5}, {1, 1, 3}, {1, 1, 1}};

@@ -3,12 +3,10 @@ package org.example.method;
 /**
  * Основной агрегатор многокритериальной модели — метод TOPSIS
  * ( Technique for Order Preference by Similarity to Ideal Solution, Hwang &amp; Yoon, 1981).
- *
  * Альтернатива ранжируется по коэффициенту близости C_i ∈ [0,1] к идеальному
  * решению: C_i = D⁻ / (D⁺ + D⁻), где D⁺/D⁻ — евклидовы расстояния до идеального
  * и антиидеального векторов взвешенной нормализованной матрицы. Геометрическая
  * интерпретация и вычислительная простота обеспечивают интеграцию в СППР (§2.1).
- *
  * Все листовые критерии — «выгоды» (больше = лучше), поскольку исходные метрики
  * предварительно приведены к полезностям u_j(x) ∈ [0,1] ({@link ValueFunctions}).
  */
@@ -33,8 +31,8 @@ public final class TopsisAggregator {
         double[][] normalized = new double[m][k];
         for (int j = 0; j < k; j++) {
             double sumSquares = 0.0;
-            for (int i = 0; i < m; i++) {
-                sumSquares += utilityMatrix[i][j] * utilityMatrix[i][j];
+            for (double[] matrix : utilityMatrix) {
+                sumSquares += matrix[j] * matrix[j];
             }
             double norm = Math.sqrt(sumSquares);
             for (int i = 0; i < m; i++) {

@@ -2,6 +2,7 @@ package org.example.sim;
 
 import lombok.RequiredArgsConstructor;
 import org.example.model.CacheResults;
+import org.example.model.CacheStrategyType;
 import org.example.model.LoadPattern;
 import org.example.model.Strategy;
 import org.example.repository.CacheResultsRepository;
@@ -10,12 +11,12 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.util.HexFormat;
 
 /**
  * Оркестратор имитационного моделирования (§2.2).
- *
  * Результаты прогона сохраняются в БД и переиспользуются по сигнатуре
  * (архетип стратегии + профиль нагрузки + эффективные параметры модели).
  * Это обеспечивает заявленное в §2.3 требование: «многократное повторение
@@ -37,27 +38,32 @@ public class SimulationService {
 
     @Transactional
     public SimulatedRun simulateForStrategy(Strategy strategy, LoadPattern pattern, SimParams requestParams) {
-        SimParams params = requestParams != null ? requestParams : emptyParams();
+        SimParams params = requestParams != null ? requestParams : SimParams.defaults();
         String signature = signature(strategy.getType(), pattern, params);
 
         return cacheResultsRepository
                 .findFirstByStrategyIdAndLoadPatternAndSimSignatureOrderByIdDesc(
                         strategy.getId(), pattern, signature)
-                .map(entity -> new SimulatedRun(entity, fromEntity(entity)))
+                .map(entity -> new SimulatedRun(entity, fromEntity(entity, strategy.getType())))
                 .orElseGet(() -> runAndStore(strategy, pattern, params, signature));
     }
 
     /** Восстановление агрегатов из сохранённой сущности (переиспользование результата). */
-    private SimulationResult fromEntity(CacheResults e) {
+    private SimulationResult fromEntity(CacheResults e, CacheStrategyType type) {
         int total = e.getTotalRequests() != null ? e.getTotalRequests() : 0;
         int cleanHits = e.getHits() != null ? e.getHits() : 0;
         int misses = e.getMisses() != null ? e.getMisses() : 0;
         int stale = e.getStaleResponses() != null ? e.getStaleResponses() : 0;
         int reads = cleanHits + stale + misses;
+        // Прогоны, сохранённые до появления счётчика: для одноуровневого локального кэша каждое
+        // обслуженное чтение по определению было локальным, для остальных — ни одного
+        int localHits = e.getLocalHits() != null ? e.getLocalHits()
+                : (StrategySimProfile.forType(type).isLocal() ? cleanHits + stale : 0);
         return new SimulationResult(
                 total, reads,
                 total - reads,
                 cleanHits, stale, misses,
+                localHits,
                 e.getEvictions() != null ? e.getEvictions() : 0,
                 new SimulationResult.PerformanceStats(
                         orZero(e.getP50Latency()), orZero(e.getP95Latency()), orZero(e.getP99Latency()),
@@ -107,6 +113,7 @@ public class SimulationService {
                 .totalRequests(result.totalRequests())
                 .hits(result.hits())
                 .misses(result.misses())
+                .localHits(result.localHits())
                 // критерии согласованности (§1.2)
                 .staleResponses(result.consistency().staleResponses())
                 .avgStalenessMin(cons.avgStalenessMin())
@@ -121,16 +128,12 @@ public class SimulationService {
         return new SimulatedRun(cacheResultsRepository.save(entity), result);
     }
 
-    private static SimParams emptyParams() {
-        return new SimParams(null, null, null, null, null, null, null);
-    }
-
     /**
      * Сигнатура прогона: SHA-256 от канонического представления эффективных
      * параметров (дефолты разрешены до хеширования, чтобы одинаковые условия
      * давали одинаковую сигнатуру независимо от способа их задания).
      */
-    private String signature(org.example.model.CacheStrategyType type, LoadPattern pattern, SimParams params) {
+    private String signature(CacheStrategyType type, LoadPattern pattern, SimParams params) {
         String effective = String.join("|",
                 type.name(),
                 pattern.name(),
@@ -145,7 +148,7 @@ public class SimulationService {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest(effective.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(hash).substring(0, 16);
-        } catch (java.security.NoSuchAlgorithmException e) {
+        } catch (NoSuchAlgorithmException e) {
             // SHA-256 гарантированно присутствует в JDK; недостижимо
             throw new IllegalStateException(e);
         }
